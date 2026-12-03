@@ -3,9 +3,9 @@
 上游的 ``spark mcp`` 走 stdio，由客户端在本机起进程。
 Aru 这类只能填 HTTP 地址的客户端连不上，所以这里把同一套工具挂到 HTTP 上。
 
-除了上游的 15 个工具，这里多挂了一个 ``send_message``：
-上游只管“按名单定时发模板”，没有“给谁发什么”这个入口。
-实现复用上游的 ``open_context`` 和 ``ChatPage``，不改上游一行代码。
+除了上游的 15 个工具，这里多挂了一个 ``send_message``。
+上游每条消息都要重开一个浏览器、重加载一遍私信页、发完关掉，
+一条要三四十秒。这里改成一个常驻浏览器，第一次慢，后面直接复用。
 """
 
 from __future__ import annotations
@@ -16,19 +16,80 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import anyio
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from dyspark import __version__
 from dyspark import selectors as sel
-from dyspark.browser import BrowserLaunchError, open_context
+from dyspark.browser import BrowserLaunchError, chrome_kwargs
 from dyspark.chat import ChatPage, PageState, SendGuardError
 from dyspark.config import SettingsError, read_settings
+from dyspark.store import DataDir
 
 EXIT_UNAVAILABLE = 69
 
 SENDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True)
+
+
+class SharedBrowser:
+    """保持一个浏览器上下文，同账号第二次起直接复用。
+
+    Playwright 的同步 API 绑线程，所以这里不丢线程池，就在当前线程跑。
+    单用户场景下阻塞几秒可以接受，换来的是不用每次重开浏览器。
+    """
+
+    def __init__(self) -> None:
+        self._playwright = None
+        self._context = None
+        self._key: tuple[str, str] | None = None
+
+    def context(self, settings, account):
+        key = (str(settings.data_dir), account.name)
+        if self._context is not None and self._key == key:
+            return self._context
+
+        self.close()
+
+        from playwright.sync_api import sync_playwright
+
+        self._playwright = sync_playwright().start()
+        profile = DataDir(settings.data_dir).profile_dir(account.name)
+        try:
+            self._context = self._playwright.chromium.launch_persistent_context(
+                str(profile), **chrome_kwargs(settings, account, on_screen=False)
+            )
+        except Exception:
+            self.close()
+            raise
+        self._key = key
+        return self._context
+
+    def drop(self) -> None:
+        """浏览器崩了就丢掉，下次重建。"""
+        self.close()
+
+    def close(self) -> None:
+        try:
+            if self._context is not None:
+                self._context.close()
+        except Exception:
+            pass
+        self._context = None
+        try:
+            if self._playwright is not None:
+                self._playwright.stop()
+        except Exception:
+            pass
+        self._playwright = None
+        self._key = None
+
+
+BROWSER = SharedBrowser()
+
+
+def _page_for(browser: SharedBrowser, settings, account):
+    context = browser.context(settings, account)
+    return context.pages[0] if context.pages else context.new_page()
 
 
 def _send_message(
@@ -39,12 +100,11 @@ def _send_message(
     text: str,
     dry_run: bool,
 ) -> dict[str, Any]:
-    """开一个账号的浏览器会话，定位会话，发一句话。阻塞，由调用方丢线程。"""
     settings = read_settings(config_path, data_dir)
     target = settings.account(account)
 
-    with open_context(settings, target, on_screen=False) as context:
-        page = context.pages[0] if context.pages else context.new_page()
+    def attempt() -> dict[str, Any]:
+        page = _page_for(BROWSER, settings, target)
         chat = ChatPage(page)
         chat.open(sel.CHAT_URL)
 
@@ -78,6 +138,15 @@ def _send_message(
             "to": to,
         }
 
+    try:
+        return attempt()
+    except Exception as exc:
+        # 浏览器可能已经被关掉或崩了，丢掉重建一次
+        log = logging.getLogger("dyspark.dm")
+        log.warning("send_message failed, rebuilding browser: %s", exc)
+        BROWSER.drop()
+        return attempt()
+
 
 def add_tools(server, config_path: Path, data_dir: Path | None) -> None:
     """在已经建好的 server 上追加工具。"""
@@ -89,13 +158,11 @@ def add_tools(server, config_path: Path, data_dir: Path | None) -> None:
         "发送前会核对收件人，点错人或同名会话不会发出去。",
         annotations=SENDS,
     )
-    async def send_message(
+    def send_message(
         account: str, to: str, text: str, dry_run: bool = False
     ) -> dict[str, Any]:
         try:
-            return await anyio.to_thread.run_sync(
-                _send_message, config_path, data_dir, account, to, text, dry_run
-            )
+            return _send_message(config_path, data_dir, account, to, text, dry_run)
         except SettingsError as exc:
             raise ToolError(f"配置错误：{exc}") from exc
         except BrowserLaunchError as exc:
@@ -140,8 +207,10 @@ def main(argv: list[str] | None = None) -> int:
     log.info("dyspark %s MCP over HTTP on %s:%d", __version__, args.host, args.port)
     log.info("客户端地址：http://<这台机器的地址>:%d/mcp", args.port)
 
-    # 传输层换掉，工具定义不动。
-    server.run("streamable-http", host=args.host, port=args.port)
+    try:
+        server.run("streamable-http", host=args.host, port=args.port)
+    finally:
+        BROWSER.close()
     return 0
 
 
