@@ -1,11 +1,14 @@
-"""MCP over Streamable HTTP: ``python -m dyspark.mcp_http``.
+"""MCP over Streamable HTTP: ``python -m dyspark.mcp_http``。
 
 上游的 ``spark mcp`` 走 stdio，由客户端在本机起进程。
 Aru 这类只能填 HTTP 地址的客户端连不上，所以这里把同一套工具挂到 HTTP 上。
 
-除了上游的 15 个工具，这里多挂了一个 ``send_message``。
-上游每条消息都要重开一个浏览器、重加载一遍私信页、发完关掉，
-一条要三四十秒。这里改成一个常驻浏览器，第一次慢，后面直接复用。
+除了上游的 15 个工具，这里多挂了两个：
+
+- ``send_message``：上游每条消息都要重开一个浏览器、重加载一遍私信页、发完关掉，
+  一条要三四十秒。这里改成一个常驻浏览器，第一次慢，后面直接复用。
+- ``read_messages``：只读，把某个会话最近几条消息取出来。上游本来就能读
+  （发送前核对收件人用的那段 JS），这里把它单独暴露成一个工具。
 """
 
 from __future__ import annotations
@@ -24,11 +27,13 @@ from dyspark import selectors as sel
 from dyspark.browser import BrowserLaunchError, chrome_kwargs
 from dyspark.chat import ChatPage, PageState, SendGuardError
 from dyspark.config import SettingsError, read_settings
+from dyspark.mcp_read import read_conversation
 from dyspark.store import DataDir
 
 EXIT_UNAVAILABLE = 69
 
 SENDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True)
+READS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
 
 
 class SharedBrowser:
@@ -148,6 +153,29 @@ def _send_message(
         return attempt()
 
 
+def _read_messages(
+    config_path: Path,
+    data_dir: Path | None,
+    account: str,
+    to: str,
+    limit: int,
+) -> dict[str, Any]:
+    settings = read_settings(config_path, data_dir)
+    target = settings.account(account)
+
+    def attempt() -> dict[str, Any]:
+        page = _page_for(BROWSER, settings, target)
+        return read_conversation(page, to, limit)
+
+    try:
+        return attempt()
+    except Exception as exc:
+        log = logging.getLogger("dyspark.dm")
+        log.warning("read_messages failed, rebuilding browser: %s", exc)
+        BROWSER.drop()
+        return attempt()
+
+
 def add_tools(server, config_path: Path, data_dir: Path | None) -> None:
     """在已经建好的 server 上追加工具。"""
 
@@ -163,6 +191,21 @@ def add_tools(server, config_path: Path, data_dir: Path | None) -> None:
     ) -> dict[str, Any]:
         try:
             return _send_message(config_path, data_dir, account, to, text, dry_run)
+        except SettingsError as exc:
+            raise ToolError(f"配置错误：{exc}") from exc
+        except BrowserLaunchError as exc:
+            raise ToolError(f"浏览器启动失败：{exc}") from exc
+
+    @server.tool(
+        description="读一个抖音会话最近几条消息，只读，不发任何消息。"
+        "account 填账号名（如 main），to 填会话显示名（好友昵称、备注名或完整群名），"
+        "limit 是取多少条（默认 20，最多 200）。"
+        "每条消息带 from_me、text、at（毫秒时间戳）。",
+        annotations=READS,
+    )
+    def read_messages(account: str, to: str, limit: int = 20) -> dict[str, Any]:
+        try:
+            return _read_messages(config_path, data_dir, account, to, limit)
         except SettingsError as exc:
             raise ToolError(f"配置错误：{exc}") from exc
         except BrowserLaunchError as exc:
